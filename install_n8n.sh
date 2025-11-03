@@ -1,54 +1,79 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# n8n One-Command Installer for Ubuntu 22.04/24.04 & Debian 12
-# - Docker + Compose
-# - Caddy (Reverse Proxy + Let's Encrypt) [optional, wenn Domain]
-# - PostgreSQL (prod)
-# - Optional: Queue mode (Redis + Worker)
-# - Korrekte ENV für N8N_HOST / WEBHOOK_URL / ENCRYPTION_KEY
-# Tested on: Ubuntu 22.04/24.04, Debian 12 (fresh/minimal)
+# n8n Clean Re-Installer for Ubuntu 22.04/24.04 & Debian 12
+# - Checks existing install, optional full wipe
+# - Docker + Compose install
+# - PostgreSQL, optional Redis + worker (Queue-Mode)
+# - Optional Caddy + Let's Encrypt (when domain provided)
+# - Correct .env handling for compose subdir
+# - Tested on Ubuntu 22.04/24.04, Debian 12
 
-#-------------------------------#
-# Helper
-#-------------------------------#
-b() { echo -e "\033[1;34m$*\033[0m"; }
-g() { echo -e "\033[1;32m$*\033[0m"; }
-y() { echo -e "\033[1;33m$*\033[0m"; }
-r() { echo -e "\033[1;31m$*\033[0m"; }
+# -------- Helpers --------
+b(){ echo -e "\033[1;34m$*\033[0m"; }
+g(){ echo -e "\033[1;32m$*\033[0m"; }
+y(){ echo -e "\033[1;33m$*\033[0m"; }
+r(){ echo -e "\033[1;31m$*\033[0m"; }
 
-require_root() {
+require_root(){
   if [[ $EUID -ne 0 ]]; then
-    r "[!] Bitte mit sudo/root ausführen."
-    exit 1
+    r "[!] Bitte mit sudo/root ausführen."; exit 1
   fi
 }
 
-detect_os() {
-  if [[ -f /etc/os-release ]]; then
-    . /etc/os-release
-    OS_ID=$ID
-    OS_VERSION_ID=$VERSION_ID
-  else
-    r "[!] Konnte /etc/os-release nicht lesen."; exit 1
-  fi
-  case "$OS_ID" in
+detect_os(){
+  . /etc/os-release || { r "[!] Konnte /etc/os-release nicht lesen."; exit 1; }
+  case "$ID" in
     ubuntu)
-      if [[ "$OS_VERSION_ID" =~ ^22\.04|24\.04$ ]]; then :
-      else r "[!] Ubuntu $OS_VERSION_ID nicht unterstützt. Nutze 22.04 oder 24.04."; exit 1; fi
+      [[ "$VERSION_ID" =~ ^22\.04|24\.04$ ]] || { r "[!] Ubuntu $VERSION_ID nicht unterstützt. Nutze 22.04 oder 24.04."; exit 1; }
       ;;
     debian)
-      if [[ "$OS_VERSION_ID" == "12" ]]; then :
-      else r "[!] Debian $OS_VERSION_ID nicht unterstützt. Nutze 12 (Bookworm)."; exit 1; fi
+      [[ "$VERSION_ID" == "12" ]] || { r "[!] Debian $VERSION_ID nicht unterstützt. Nutze 12 (Bookworm)."; exit 1; }
       ;;
-    *) r "[!] Nicht unterstütztes System: $OS_ID $OS_VERSION_ID"; exit 1;;
+    *) r "[!] Nicht unterstütztes System: $PRETTY_NAME"; exit 1;;
   esac
   g "[OK] Erkannt: $PRETTY_NAME"
 }
 
-prompt_inputs() {
-  b "=== n8n Installation – Eingaben ==="
+install_docker(){
+  b "=== Docker & Compose installieren ==="
+  apt-get update -y
+  apt-get install -y ca-certificates curl gnupg lsb-release openssl
+  install -m 0755 -d /etc/apt/keyrings
+  if [[ ! -f /etc/apt/keyrings/docker.gpg ]]; then
+    curl -fsSL https://download.docker.com/linux/${ID}/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.gpg
+  fi
+  echo \
+"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} \
+$(. /etc/os-release; echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
 
+  apt-get update -y
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker
+  g "[OK] Docker: $(docker --version | head -n1)"
+  g "[OK] Compose: $(docker compose version | head -n1)"
+}
+
+maybe_wipe_existing(){
+  if [[ -d "${PROJECT_DIR:-/opt/n8n}" ]] && [[ -f "${PROJECT_DIR:-/opt/n8n}/compose/docker-compose.yml" ]]; then
+    b "=== Vorhandene Installation erkannt: ${PROJECT_DIR} ==="
+    read -rp "Alte Installation KOMPLETT entfernen (Container, Volumes, Dateien)? [y/N]: " WIPE
+    WIPE=${WIPE:-N}
+    if [[ "$WIPE" =~ ^[yY]$ ]]; then
+      set +e
+      ( cd "${PROJECT_DIR}/compose" && docker compose --env-file ../.env down -v ) 2>/dev/null
+      set -e
+      rm -rf "${PROJECT_DIR}"
+      g "[OK] Vorherige Installation entfernt."
+    else
+      y "Alte Installation bleibt bestehen. Es wird versucht, darüber zu installieren."
+    fi
+  fi
+}
+
+prompt_inputs(){
+  b "=== n8n Installation – Eingaben ==="
   read -rp "Projektverzeichnis (Default: /opt/n8n): " PROJECT_DIR
   PROJECT_DIR=${PROJECT_DIR:-/opt/n8n}
 
@@ -58,19 +83,27 @@ prompt_inputs() {
   read -rp "Domain für HTTPS (leer lassen für lokalen Betrieb ohne Domain): " N8N_DOMAIN
   if [[ -n "${N8N_DOMAIN}" ]]; then
     read -rp "E-Mail für Let's Encrypt (z.B. admin@example.com): " LE_EMAIL
-    if [[ -z "${LE_EMAIL}" ]]; then r "[!] E-Mail benötigt, wenn Domain gesetzt ist."; exit 1; fi
+    [[ -n "${LE_EMAIL}" ]] || { r "[!] E-Mail benötigt, wenn Domain gesetzt ist."; exit 1; }
     USE_CADDY=1
+    N8N_PROTOCOL="https"
+    N8N_HOST="${N8N_DOMAIN}"
+    WEBHOOK_URL="https://${N8N_DOMAIN}"
+    N8N_PROXY_HOPS=1
   else
     USE_CADDY=0
     read -rp "Lokaler Port für n8n (Default: 5678): " N8N_PORT
     N8N_PORT=${N8N_PORT:-5678}
+    HOST_IP=$(hostname -I | awk '{print $1}')
+    N8N_PROTOCOL="http"
+    N8N_HOST="${HOST_IP}"
+    WEBHOOK_URL="http://${HOST_IP}:${N8N_PORT}"
+    N8N_PROXY_HOPS=0
   fi
 
   read -rp "PostgreSQL DB-Name [Default: n8n]: " DB_NAME
   DB_NAME=${DB_NAME:-n8n}
   read -rp "PostgreSQL Benutzer [Default: n8n]: " DB_USER
   DB_USER=${DB_USER:-n8n}
-  # sichere DB-Passworteingabe
   while true; do
     read -rsp "PostgreSQL Passwort: " DB_PASSWORD; echo
     [[ -n "$DB_PASSWORD" ]] && break || y "Passwort darf nicht leer sein."
@@ -86,7 +119,6 @@ prompt_inputs() {
     esac
   done
 
-  # Encryption Key
   while true; do
     read -rp "Eigenen N8N_ENCRYPTION_KEY setzen? [y/N]: " SET_KEY
     SET_KEY=${SET_KEY:-N}
@@ -98,56 +130,18 @@ prompt_inputs() {
         done
         break
       ;;
-      [nN]) ENC_KEY="$(openssl rand -base64 36 | tr -d '=+/ ' | cut -c1-32)"; break ;;
+      [nN]) ENC_KEY="$(openssl rand -base64 48 | tr -d '=+/ ' | cut -c1-32)"; break ;;
       *) y "Bitte y oder n." ;;
     esac
   done
 
-  # Admin-Invite-Hinweis (n8n erstellt ersten User via UI/Invite)
-  y "Info: Der erste n8n-User wird nach Start in der UI angelegt (Invite)."
+  y "Hinweis: Der erste Benutzer wird in der n8n-UI angelegt (Invite-Screen)."
 }
 
-install_docker() {
-  b "=== Docker & Compose installieren ==="
-  apt-get update -y
-  apt-get install -y ca-certificates curl gnupg lsb-release openssl
-  install -m 0755 -d /etc/apt/keyrings
-  if [[ ! -f /etc/apt/keyrings/docker.gpg ]]; then
-    curl -fsSL https://download.docker.com/linux/${OS_ID}/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-    chmod a+r /etc/apt/keyrings/docker.gpg
-  fi
-  echo \
-  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${OS_ID} \
-  $(. /etc/os-release; echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
-
-  apt-get update -y
-  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-
-  systemctl enable --now docker
-  docker --version
-  docker compose version
-  g "[OK] Docker & Compose installiert."
-}
-
-prepare_project() {
+prepare_project(){
   b "=== Projektstruktur anlegen ==="
-  mkdir -p "${PROJECT_DIR}"/{data/postgres,data/n8n,data/caddy,compose}
+  mkdir -p "${PROJECT_DIR}"/{data/postgres,data/n8n,data/caddy,data/redis,compose}
   cd "${PROJECT_DIR}"
-
-  # .env schreiben
-  N8N_PROTOCOL="http"
-  if [[ $USE_CADDY -eq 1 ]]; then
-    N8N_PROTOCOL="https"
-    N8N_HOST="${N8N_DOMAIN}"
-    WEBHOOK_URL="https://${N8N_DOMAIN}"
-    N8N_PROXY_HOPS=1
-  else
-    # lokal
-    HOST_IP=$(hostname -I | awk '{print $1}')
-    N8N_HOST="${HOST_IP}"
-    WEBHOOK_URL="http://${HOST_IP}:${N8N_PORT}"
-    N8N_PROXY_HOPS=0
-  fi
 
   cat > .env <<EOF
 # ---- Global ----
@@ -157,11 +151,9 @@ TZ=${TZ}
 N8N_ENCRYPTION_KEY=${ENC_KEY}
 N8N_HOST=${N8N_HOST}
 N8N_PROTOCOL=${N8N_PROTOCOL}
-# interner n8n-Port bleibt 5678; nach außen via Caddy (443) oder lokal via Host-Port
 N8N_PORT=5678
 WEBHOOK_URL=${WEBHOOK_URL}
 N8N_PROXY_HOPS=${N8N_PROXY_HOPS}
-# empfehlenswerte Defaults
 N8N_DIAGNOSTICS_ENABLED=false
 N8N_HIRING_BANNER_ENABLED=false
 N8N_PERSONALIZATION_ENABLED=false
@@ -185,12 +177,15 @@ QUEUE_BULL_REDIS_PORT=6379
 USE_CADDY=${USE_CADDY}
 N8N_DOMAIN=${N8N_DOMAIN:-}
 LE_EMAIL=${LE_EMAIL:-}
-
 EOF
-  g "[OK] .env geschrieben: ${PROJECT_DIR}/.env"
+  # wichtig: .env auch ins compose-Verzeichnis kopieren, damit Compose sie sicher lädt
+  cp .env compose/.env
+  g "[OK] .env erstellt und für Compose bereit."
+}
 
-  # docker-compose.yml erzeugen
-  b "=== docker-compose.yml schreiben ==="
+write_compose_files(){
+  b "=== Compose-Dateien schreiben ==="
+  # Basis-Compose (ohne Ports an n8n; Publishing regeln wir in overrides)
   cat > compose/docker-compose.yml <<'YAML'
 services:
   postgres:
@@ -207,9 +202,8 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${DB_POSTGRESDB_USER} -d ${DB_POSTGRESDB_DATABASE}"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
 
-  # Redis wird nur genutzt, wenn EXECUTIONS_MODE=queue
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -220,7 +214,7 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
 
   n8n:
     image: docker.n8n.io/n8nio/n8n:latest
@@ -254,11 +248,20 @@ services:
       - QUEUE_BULL_REDIS_PORT=${QUEUE_BULL_REDIS_PORT}
     volumes:
       - ../data/n8n:/home/node/.n8n
-    # Bei lokalem Betrieb mappen wir den Port direkt
-    ports:
-      - "${USE_CADDY:-0} != 1 ? ${N8N_PORT:-5678}:5678"  # wird durch compose override gelöst
 
-  # Caddy nur, wenn Domain gesetzt wurde
+YAML
+
+  # Override für lokalen Betrieb (Port publish)
+  cat > compose/docker-compose.local.yml <<'YAML'
+services:
+  n8n:
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+YAML
+
+  # Caddy-Compose (nur wenn Domain genutzt wird)
+  cat > compose/docker-compose.caddy.yml <<'YAML'
+services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -276,28 +279,41 @@ services:
     ports:
       - "80:80"
       - "443:443"
-    # Caddy wird nur benötigt, wenn USE_CADDY=1
-    deploy:
-      replicas: 1
 YAML
 
-  # Compose override für Port-Binding lokal
-  cat > compose/docker-compose.override.yml <<'YAML'
-services:
-  n8n:
-    # Nur wenn KEIN Caddy genutzt wird, Port direkt veröffentlichen
-    ports:
-      - "${N8N_PORT:-5678}:5678"
-  caddy:
-    # Wenn keine Domain, verhindere Start von Caddy indem eine nicht-existierende command gesetzt wird
-    command: ["/bin/sh", "-c", "if [ \"${USE_CADDY}\" = \"1\" ]; then caddy run --config /etc/caddy/Caddyfile --adapter caddyfile; else echo 'Caddy disabled'; sleep 3600000; fi"]
+  # Optionaler Worker, wenn Queue-Mode aktiv
+  if [[ "${EXECUTIONS_MODE}" == "queue" ]]; then
+    cat >> compose/docker-compose.yml <<'YAML'
+  n8n-worker:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      - TZ=${TZ}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=${DB_TYPE}
+      - DB_POSTGRESDB_HOST=${DB_POSTGRESDB_HOST}
+      - DB_POSTGRESDB_PORT=${DB_POSTGRESDB_PORT}
+      - DB_POSTGRESDB_DATABASE=${DB_POSTGRESDB_DATABASE}
+      - DB_POSTGRESDB_USER=${DB_POSTGRESDB_USER}
+      - DB_POSTGRESDB_PASSWORD=${DB_POSTGRESDB_PASSWORD}
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=${QUEUE_BULL_REDIS_HOST}
+      - QUEUE_BULL_REDIS_PORT=${QUEUE_BULL_REDIS_PORT}
+    command: ["n8n", "worker"]
+    volumes:
+      - ../data/n8n:/home/node/.n8n
 YAML
+  fi
 
-  # Caddyfile für HTTPS-Reverse-Proxy, wenn Domain genutzt wird
+  # Caddyfile
   cat > compose/Caddyfile <<'CADDY'
 {
   email {env.LE_EMAIL}
-  # optional: acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
 }
 
 {env.N8N_DOMAIN} {
@@ -314,24 +330,29 @@ YAML
   }
 }
 CADDY
-
-  g "[OK] docker-compose.yml + Overrides + Caddyfile erstellt: ${PROJECT_DIR}/compose"
+  g "[OK] Compose-Dateien geschrieben."
 }
 
-start_stack() {
+start_stack(){
   b "=== Stack starten ==="
   cd "${PROJECT_DIR}/compose"
-  # Wenn Domain leer → USE_CADDY=0 in .env (bereits gesetzt). Compose startet Caddy "schlafend".
   docker compose pull
-  docker compose up -d
+
+  if [[ "${USE_CADDY}" -eq 1 ]]; then
+    # Domain-Betrieb (HTTPS über Caddy)
+    docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+  else
+    # Lokaler Betrieb (Port publish)
+    docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+  fi
   g "[OK] Container gestartet."
 }
 
-post_info() {
+post_info(){
   b "=== Fertig ==="
-  if [[ $USE_CADDY -eq 1 ]]; then
+  if [[ "${USE_CADDY}" -eq 1 ]]; then
     echo "n8n URL: https://${N8N_DOMAIN}"
-    echo "Zertifikate werden automatisch via Let's Encrypt bezogen."
+    echo "Zertifikate werden automatisch via Let's Encrypt bezogen (Ports 80/443 offen + DNS korrekt)."
   else
     echo "n8n URL: http://${N8N_HOST}:${N8N_PORT}"
   fi
@@ -341,31 +362,30 @@ post_info() {
   echo "Persistenz:"
   echo "  - n8n:     ${PROJECT_DIR}/data/n8n"
   echo "  - postgres:${PROJECT_DIR}/data/postgres"
+  echo "  - redis:   ${PROJECT_DIR}/data/redis"
   echo "  - caddy:   ${PROJECT_DIR}/data/caddy (nur bei Domain)"
-  echo
-  y "Wichtig:"
-  echo "  - Der erste Benutzer wird in der n8n-UI angelegt (Invite)."
-  echo "  - Encryption Key ist in .env gesetzt (N8N_ENCRYPTION_KEY)."
-  echo "  - WEBHOOK_URL/N8N_HOST/N8N_PROTOCOL sind passend konfiguriert."
-  [[ $USE_QUEUE -eq 1 ]] && echo "  - Queue-Mode aktiv: Redis + Worker über Hauptprozess (n8n) verarbeitet."
   echo
   echo "Befehle:"
   echo "  cd ${PROJECT_DIR}/compose"
   echo "  docker compose ps"
   echo "  docker compose logs -f n8n"
-  echo "  docker compose restart n8n"
   echo "  docker compose pull && docker compose up -d   # Update"
+  echo "  docker compose down -v                        # Stop + Volumes"
   echo
   g "Done."
 }
 
-#-------------------------------#
-# Main
-#-------------------------------#
+# -------- Main --------
 require_root
 detect_os
+# vorab Projektpfad erfragen, damit wir vorhandene Installation erkennen können
+read -rp "Projektverzeichnis prüfen/verwenden (Default: /opt/n8n): " PROJECT_DIR
+PROJECT_DIR=${PROJECT_DIR:-/opt/n8n}
+maybe_wipe_existing
+# restliche Eingaben holen
 prompt_inputs
 install_docker
 prepare_project
+write_compose_files
 start_stack
 post_info
