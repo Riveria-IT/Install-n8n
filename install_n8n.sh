@@ -2,33 +2,31 @@
 set -Eeuo pipefail
 
 # n8n Clean Re-Installer for Ubuntu 22.04/24.04 & Debian 12
-# - Checks existing install, optional full wipe
-# - Docker + Compose install
-# - PostgreSQL, optional Redis + worker (Queue-Mode)
-# - Optional Caddy + Let's Encrypt (when domain provided)
-# - Correct .env handling for compose subdir
+# - Detects existing install, optional full wipe (containers, volumes, files)
+# - Installs Docker + Compose plugin
+# - Sets up PostgreSQL; optional Redis + worker (Queue mode)
+# - Optional Caddy + Let's Encrypt when a domain is provided
+# - Correct .env handling for compose subdirectory
 # - Tested on Ubuntu 22.04/24.04, Debian 12
 
-# -------- Helpers --------
+# ---------- Helpers ----------
 b(){ echo -e "\033[1;34m$*\033[0m"; }
 g(){ echo -e "\033[1;32m$*\033[0m"; }
 y(){ echo -e "\033[1;33m$*\033[0m"; }
 r(){ echo -e "\033[1;31m$*\033[0m"; }
 
 require_root(){
-  if [[ $EUID -ne 0 ]]; then
-    r "[!] Bitte mit sudo/root ausführen."; exit 1
-  fi
+  if [[ $EUID -ne 0 ]]; then r "[!] Bitte mit sudo/root ausführen."; exit 1; fi
 }
 
 detect_os(){
   . /etc/os-release || { r "[!] Konnte /etc/os-release nicht lesen."; exit 1; }
   case "$ID" in
     ubuntu)
-      [[ "$VERSION_ID" =~ ^22\.04|24\.04$ ]] || { r "[!] Ubuntu $VERSION_ID nicht unterstützt. Nutze 22.04 oder 24.04."; exit 1; }
+      [[ "$VERSION_ID" =~ ^22\.04|24\.04$ ]] || { r "[!] Ubuntu $VERSION_ID nicht unterstützt (nur 22.04/24.04)."; exit 1; }
       ;;
     debian)
-      [[ "$VERSION_ID" == "12" ]] || { r "[!] Debian $VERSION_ID nicht unterstützt. Nutze 12 (Bookworm)."; exit 1; }
+      [[ "$VERSION_ID" == "12" ]] || { r "[!] Debian $VERSION_ID nicht unterstützt (nur 12 Bookworm)."; exit 1; }
       ;;
     *) r "[!] Nicht unterstütztes System: $PRETTY_NAME"; exit 1;;
   esac
@@ -41,18 +39,34 @@ install_docker(){
   apt-get install -y ca-certificates curl gnupg lsb-release openssl
   install -m 0755 -d /etc/apt/keyrings
   if [[ ! -f /etc/apt/keyrings/docker.gpg ]]; then
-    curl -fsSL https://download.docker.com/linux/${ID}/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
     chmod a+r /etc/apt/keyrings/docker.gpg
   fi
-  echo \
-"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} \
-$(. /etc/os-release; echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
-
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} $(. /etc/os-release; echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
   apt-get update -y
   apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   systemctl enable --now docker
-  g "[OK] Docker: $(docker --version | head -n1)"
-  g "[OK] Compose: $(docker compose version | head -n1)"
+  g "[OK] Docker:   $(docker --version | head -n1)"
+  g "[OK] Compose:  $(docker compose version | head -n1)"
+}
+
+port_in_use(){
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | grep -qE ":${p}\s"
+  else
+    netstat -ltn 2>/dev/null | grep -qE ":${p}\s"
+  fi
+}
+
+check_ports_if_domain(){
+  if [[ "${USE_CADDY:-0}" -eq 1 ]]; then
+    local bad=0
+    for p in 80 443; do
+      if port_in_use "$p"; then y "Warnung: Port ${p} ist bereits belegt. Caddy/Let's Encrypt könnte fehlschlagen."; bad=1; fi
+    done
+    [[ $bad -eq 1 ]] && y "Tipp: laufende Webserver stoppen oder Ports ändern, bevor du fortfährst."
+  fi
 }
 
 maybe_wipe_existing(){
@@ -178,14 +192,14 @@ USE_CADDY=${USE_CADDY}
 N8N_DOMAIN=${N8N_DOMAIN:-}
 LE_EMAIL=${LE_EMAIL:-}
 EOF
-  # wichtig: .env auch ins compose-Verzeichnis kopieren, damit Compose sie sicher lädt
+
+  # .env auch ins compose-Verzeichnis kopieren, damit Compose sicher lädt
   cp .env compose/.env
   g "[OK] .env erstellt und für Compose bereit."
 }
 
 write_compose_files(){
   b "=== Compose-Dateien schreiben ==="
-  # Basis-Compose (ohne Ports an n8n; Publishing regeln wir in overrides)
   cat > compose/docker-compose.yml <<'YAML'
 services:
   postgres:
@@ -204,6 +218,7 @@ services:
       timeout: 5s
       retries: 20
 
+  # Redis läuft immer mit; wird nur im Queue-Mode genutzt
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -248,10 +263,9 @@ services:
       - QUEUE_BULL_REDIS_PORT=${QUEUE_BULL_REDIS_PORT}
     volumes:
       - ../data/n8n:/home/node/.n8n
-
 YAML
 
-  # Override für lokalen Betrieb (Port publish)
+  # Port-Publishing für lokalen Betrieb
   cat > compose/docker-compose.local.yml <<'YAML'
 services:
   n8n:
@@ -259,7 +273,7 @@ services:
       - "${N8N_PORT:-5678}:5678"
 YAML
 
-  # Caddy-Compose (nur wenn Domain genutzt wird)
+  # Caddy (nur bei Domain)
   cat > compose/docker-compose.caddy.yml <<'YAML'
 services:
   caddy:
@@ -330,6 +344,7 @@ YAML
   }
 }
 CADDY
+
   g "[OK] Compose-Dateien geschrieben."
 }
 
@@ -337,12 +352,9 @@ start_stack(){
   b "=== Stack starten ==="
   cd "${PROJECT_DIR}/compose"
   docker compose pull
-
   if [[ "${USE_CADDY}" -eq 1 ]]; then
-    # Domain-Betrieb (HTTPS über Caddy)
     docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
   else
-    # Lokaler Betrieb (Port publish)
     docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
   fi
   g "[OK] Container gestartet."
@@ -352,20 +364,20 @@ post_info(){
   b "=== Fertig ==="
   if [[ "${USE_CADDY}" -eq 1 ]]; then
     echo "n8n URL: https://${N8N_DOMAIN}"
-    echo "Zertifikate werden automatisch via Let's Encrypt bezogen (Ports 80/443 offen + DNS korrekt)."
+    echo "Zertifikate via Let's Encrypt (Ports 80/443 müssen frei sein, DNS korrekt zeigen)."
   else
     echo "n8n URL: http://${N8N_HOST}:${N8N_PORT}"
   fi
   echo
   echo "Projektpfad: ${PROJECT_DIR}"
-  echo "Compose-Dateien: ${PROJECT_DIR}/compose"
-  echo "Persistenz:"
+  echo "Compose:     ${PROJECT_DIR}/compose"
+  echo "Daten:"
   echo "  - n8n:     ${PROJECT_DIR}/data/n8n"
   echo "  - postgres:${PROJECT_DIR}/data/postgres"
   echo "  - redis:   ${PROJECT_DIR}/data/redis"
-  echo "  - caddy:   ${PROJECT_DIR}/data/caddy (nur bei Domain)"
+  echo "  - caddy:   ${PROJECT_DIR}/data/caddy (nur Domain)"
   echo
-  echo "Befehle:"
+  echo "Nützliche Befehle:"
   echo "  cd ${PROJECT_DIR}/compose"
   echo "  docker compose ps"
   echo "  docker compose logs -f n8n"
@@ -375,17 +387,25 @@ post_info(){
   g "Done."
 }
 
-# -------- Main --------
+# ---------- Main ----------
 require_root
 detect_os
-# vorab Projektpfad erfragen, damit wir vorhandene Installation erkennen können
+
+# Projektpfad zuerst abfragen (zum Erkennen & optionalen Wipe)
 read -rp "Projektverzeichnis prüfen/verwenden (Default: /opt/n8n): " PROJECT_DIR
 PROJECT_DIR=${PROJECT_DIR:-/opt/n8n}
 maybe_wipe_existing
-# restliche Eingaben holen
+
+# restliche Eingaben
 prompt_inputs
+check_ports_if_domain
+
 install_docker
 prepare_project
+
+# WICHTIG: Shell-Variable für write_compose_files setzen (Fix für 'unbound variable')
+EXECUTIONS_MODE=$([[ ${USE_QUEUE:-0} -eq 1 ]] && echo "queue" || echo "regular")
+
 write_compose_files
 start_stack
 post_info
