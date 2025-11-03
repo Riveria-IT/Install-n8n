@@ -2,12 +2,11 @@
 set -Eeuo pipefail
 
 # n8n Clean Re-Installer for Ubuntu 22.04/24.04 & Debian 12
-# - Detects existing install, optional full wipe (containers, volumes, files)
-# - Installs Docker + Compose plugin
-# - Sets up PostgreSQL; optional Redis + worker (Queue mode)
-# - Optional Caddy + Let's Encrypt when a domain is provided
-# - Correct .env handling for compose subdirectory
-# - Tested on Ubuntu 22.04/24.04, Debian 12
+# - Force-Clean (optional) oder gezieltes Wipe bei bestehender Installation
+# - Docker + Compose
+# - PostgreSQL; optional Redis + Worker (Queue-Mode)
+# - Optional Caddy + Let's Encrypt (bei Domain)
+# - .env wird korrekt auch im compose-Ordner bereitgestellt
 
 # ---------- Helpers ----------
 b(){ echo -e "\033[1;34m$*\033[0m"; }
@@ -44,7 +43,7 @@ install_docker(){
   g "[OK] Compose:  $(docker compose version | head -n1)"
 }
 
-# --- FIXED: Port-Check bricht das Script NICHT mehr ab ---
+# --- Port-Check: bricht dank set +e NICHT mehr ab ---
 port_in_use(){
   local p="$1" rc=1
   set +e
@@ -61,10 +60,20 @@ check_ports_if_domain(){
   if [[ "${USE_CADDY:-0}" -eq 1 ]]; then
     local bad=0
     for p in 80 443; do
-      if port_in_use "$p"; then y "Warnung: Port ${p} ist bereits belegt. Caddy/Let's Encrypt könnte fehlschlagen."; bad=1; fi
+      if port_in_use "$p"; then y "Warnung: Port ${p} ist belegt. Caddy/Let's Encrypt kann scheitern."; bad=1; fi
     done
-    [[ $bad -eq 1 ]] && y "Tipp: laufende Webserver stoppen oder Ports freimachen."
+    [[ $bad -eq 1 ]] && y "Tipp: Webserver auf 80/443 stoppen oder Ports freimachen."
   fi
+}
+
+force_clean(){
+  b "=== Force-Clean gestartet ==="
+  set +e
+  ( cd "${PROJECT_DIR}/compose" && docker compose --env-file ../.env down -v ) 2>/dev/null
+  set -e
+  rm -rf "${PROJECT_DIR}"
+  docker network prune -f >/dev/null 2>&1 || true
+  g "[OK] Force-Clean erledigt."
 }
 
 maybe_wipe_existing(){
@@ -73,11 +82,7 @@ maybe_wipe_existing(){
     read -rp "Alte Installation KOMPLETT entfernen (Container, Volumes, Dateien)? [y/N]: " WIPE
     WIPE=${WIPE:-N}
     if [[ "$WIPE" =~ ^[yY]$ ]]; then
-      set +e
-      ( cd "${PROJECT_DIR}/compose" && docker compose --env-file ../.env down -v ) 2>/dev/null
-      set -e
-      rm -rf "${PROJECT_DIR}"
-      g "[OK] Vorherige Installation entfernt."
+      force_clean
     else
       y "Alte Installation bleibt bestehen. Es wird versucht, darüber zu installieren."
     fi
@@ -89,10 +94,19 @@ prompt_inputs(){
   read -rp "Projektverzeichnis (Default: /opt/n8n): " PROJECT_DIR
   PROJECT_DIR=${PROJECT_DIR:-/opt/n8n}
 
+  # Force-Clean optional IMMER anbieten (auch ohne alte Compose-Datei)
+  read -rp "Hart aufräumen (auch wenn keine alte Compose-Datei gefunden wird)? [y/N]: " FORCE_CLEAN
+  FORCE_CLEAN=${FORCE_CLEAN:-N}
+  if [[ "$FORCE_CLEAN" =~ ^[yY]$ ]]; then
+    force_clean
+  fi
+
   read -rp "Timezone (z.B. Europe/Zurich) [Default: Europe/Zurich]: " TZ
   TZ=${TZ:-Europe/Zurich}
 
   read -rp "Domain für HTTPS (leer lassen für lokalen Betrieb ohne Domain): " N8N_DOMAIN
+  # kleine Bereinigung: Leerzeichen raus
+  N8N_DOMAIN="$(echo -n "${N8N_DOMAIN}" | tr -d ' ')"
   if [[ -n "${N8N_DOMAIN}" ]]; then
     read -rp "E-Mail für Let's Encrypt (z.B. admin@example.com): " LE_EMAIL
     [[ -n "${LE_EMAIL}" ]] || { r "[!] E-Mail benötigt, wenn Domain gesetzt ist."; exit 1; }
@@ -191,7 +205,7 @@ N8N_DOMAIN=${N8N_DOMAIN:-}
 LE_EMAIL=${LE_EMAIL:-}
 EOF
 
-  # .env auch ins compose-Verzeichnis kopieren, damit Compose sicher lädt
+  # .env auch ins compose-Verzeichnis kopieren
   cp .env compose/.env
   g "[OK] .env erstellt und für Compose bereit."
 }
@@ -358,7 +372,7 @@ post_info(){
   b "=== Fertig ==="
   if [[ "${USE_CADDY}" -eq 1 ]]; then
     echo "n8n URL: https://${N8N_DOMAIN}"
-    echo "Zertifikate via Let's Encrypt (Ports 80/443 müssen frei sein, DNS korrekt zeigen)."
+    echo "Zertifikate via Let's Encrypt (Ports 80/443 müssen frei sein; DNS korrekt)."
   else
     echo "n8n URL: http://${N8N_HOST}:${N8N_PORT}"
   fi
@@ -384,6 +398,7 @@ post_info(){
 # ---------- Main ----------
 require_root
 detect_os
+
 read -rp "Projektverzeichnis prüfen/verwenden (Default: /opt/n8n): " PROJECT_DIR
 PROJECT_DIR=${PROJECT_DIR:-/opt/n8n}
 maybe_wipe_existing
